@@ -5,14 +5,14 @@ import {
   type Command,
   type ProtocolEvent,
 } from '@langchain/langgraph';
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, getTableColumns, sql } from 'drizzle-orm';
 import type { HITLRequest, HITLResponse } from 'langchain';
 import { createConversationAgent, type AgentContext } from '../agents/agent.js';
 import { AgentInvocation } from '../agents/invocation.js';
 import { createModalWorkspace } from '../agents/modal.js';
 import type { Config } from '../config/env.js';
 import type { Database } from '../database/client.js';
-import { approvalAudits, conversations } from '../database/schema.js';
+import { approvalAudits, conversations, projects } from '../database/schema.js';
 import { availableModel, configuredModel } from '../models/configuration.js';
 import { AppError } from './app-error.js';
 
@@ -31,13 +31,11 @@ export function createExecution(
     agent.graph.getState({ configurable: { thread_id: id } });
   async function owned(id: string, identity: AgentContext) {
     const [row] = await database.db
-      .select()
+      .select(getTableColumns(conversations))
       .from(conversations)
+      .innerJoin(projects, eq(projects.id, conversations.projectId))
       .where(
-        and(
-          eq(conversations.id, id),
-          eq(conversations.userId, identity.userId),
-        ),
+        and(eq(conversations.id, id), eq(projects.userId, identity.userId)),
       );
     if (!row) throw new AppError(404, 'Not found');
     return row;
@@ -68,17 +66,12 @@ export function createExecution(
     },
     cancel(id: string, identity: AgentContext) {
       return locked(id, async () => {
+        await owned(id, identity);
         const [row] = await database.db
           .update(conversations)
           .set({ closedAt: sql`coalesce(${conversations.closedAt}, now())` })
-          .where(
-            and(
-              eq(conversations.id, id),
-              eq(conversations.userId, identity.userId),
-            ),
-          )
+          .where(eq(conversations.id, id))
           .returning();
-        if (!row) throw new AppError(404, 'Not found');
         active.get(id)?.abort();
         return { ...row, active: active.has(id) };
       });

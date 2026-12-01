@@ -72,11 +72,33 @@ export const approvalAudits = pgTable(
   ],
 );
 
+export const projects = pgTable(
+  'projects',
+  {
+    id: uuid('id').primaryKey(),
+    userId: uuid('user_id').notNull(),
+    name: text('name').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => [
+    index('projects_owner_created_id_idx').on(
+      table.userId,
+      table.createdAt,
+      table.id,
+    ),
+  ],
+);
+
 export const conversations = pgTable(
   'conversations',
   {
     id: uuid('id').primaryKey(),
-    userId: text('user_id').notNull(),
+    projectId: uuid('project_id').notNull(),
     lastExecutionModelConfigId: uuid('last_execution_model_config_id'),
     closedAt: timestamp('closed_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true })
@@ -84,8 +106,8 @@ export const conversations = pgTable(
       .notNull(),
   },
   (table) => [
-    index('conversations_owner_created_id_idx').on(
-      table.userId,
+    index('conversations_project_created_id_idx').on(
+      table.projectId,
       table.createdAt,
       table.id,
     ),

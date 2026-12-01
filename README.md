@@ -4,7 +4,7 @@ Agentloom 是使用 Deep Agents SDK 和 PostgreSQL 的单进程 Agent 后端。�
 
 ## 范围与部署约束
 
-首版支持 HS256 JWT 认证、用户会话隔离、全局模型配置、持久化状态查询、SSE、调用限额、显式继续、取消和人工审批。服务只运行一个 API 进程、一个实例；不要使用 cluster、多 worker、多个 Compose 项目共享业务库或扩容 API。Provider 和模型配置由所有认证用户共享并可管理，暂不区分管理员。
+首版支持 HS256 JWT 认证、项目管理与会话隔离、全局模型配置、持久化状态查询、SSE、调用限额、显式继续、取消和人工审批。服务只运行一个 API 进程、一个实例；不要使用 cluster、多 worker、多个 Compose 项目共享业务库或扩容 API。Provider 和模型配置由所有认证用户共享并可管理，暂不区分管理员。
 
 不提供自动恢复、任务队列、逐次执行归档、历史快照浏览、SSE 重放、长期记忆、任意代码执行或 Agent 安全沙箱。重启不会自动调用模型或工具。
 
@@ -62,17 +62,29 @@ pnpm dev
 
 ## 认证、原生输入与事件流
 
-先通过 `POST /auth/register` 注册邮箱和密码，再通过 `POST /auth/login` 获取 `accessToken`。后续请求携带 `Authorization: Bearer <accessToken>`，账号信息通过 `GET /auth/me` 查询，令牌过期后重新登录。所有会话接口均验证账号和资源归属。
+先通过 `POST /auth/register` 注册邮箱和密码，再通过 `POST /auth/login` 获取 `accessToken`。后续请求携带 `Authorization: Bearer <accessToken>`，账号信息通过 `GET /auth/me` 查询，令牌过期后重新登录。项目归创建者所有，会话按所属项目校验访问权限。
 
-创建 Provider 和模型后保存返回的 `modelConfigId`。每次新输入在运行地址的 query 中选择模型，请求体直接使用 SDK 的消息形状：
+创建项目后，使用返回的 `projectId` 创建和列出该项目的会话。创建 Provider 和模型后保存返回的 `modelConfigId`。每次新输入在运行地址的 query 中选择模型，请求体直接使用 SDK 的消息形状：
 
 ```sh
 export API_URL=http://127.0.0.1:3000
 export TOKEN='替换为登录返回的accessToken'
 export MODEL_CONFIG_ID='替换为modelConfigId'
+
+curl --fail -X POST "$API_URL/projects" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"我的项目"}'
+export PROJECT_ID='替换为响应中的projectId'
+
 curl --fail -X POST "$API_URL/conversations" \
-  -H "Authorization: Bearer $TOKEN"
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d "{\"projectId\":\"$PROJECT_ID\"}"
 export CONVERSATION_ID='替换为响应中的conversationId'
+
+curl --fail "$API_URL/conversations?projectId=$PROJECT_ID&limit=20" \
+  -H "Authorization: Bearer $TOKEN"
 
 curl -N --fail -X POST "$API_URL/conversations/$CONVERSATION_ID/runs?modelConfigId=$MODEL_CONFIG_ID" \
   -H "Authorization: Bearer $TOKEN" \
@@ -108,7 +120,7 @@ for await (const { data: event } of response
 }
 ```
 
-`GET /conversations/:id` 直接返回 SDK snapshot，包括 `values`、`next`、`tasks` 和 checkpoint 配置等字段。消息使用 SDK 的 JSON 序列化表示，状态查询不会执行模型。`GET /conversations/:id/metadata` 返回会话记录、`active` 和 `approvalAudit`，用于业务状态和审计展示；会话列表通过 `GET /conversations?limit=20` 查询并使用 `nextCursor` 分页。
+`GET /conversations/:id` 直接返回 SDK snapshot，包括 `values`、`next`、`tasks` 和 checkpoint 配置等字段。消息使用 SDK 的 JSON 序列化表示，状态查询不会执行模型。`GET /conversations/:id/metadata` 返回包含 `projectId` 的会话记录、`active` 和 `approvalAudit`，用于业务状态和审计展示。项目列表和项目内的会话列表均使用响应中的 `nextCursor` 分页。
 
 一次请求持有完整执行作用域。连接结束后按保存的 snapshot 判断下一步；普通未完成任务传 `null` 显式继续：
 
