@@ -25,7 +25,13 @@ import { initializeDatabase } from '../src/database/initialize.js';
 import { approvalAudits, modelConfigs } from '../src/database/schema.js';
 import { createExecution } from '../src/runtime/execution.js';
 import { createProvider, createModel } from '../src/models/manage.js';
-import { jwtFixture, prepareUsers, userA, userB } from './auth-helpers.js';
+import {
+  createProject,
+  jwtFixture,
+  prepareUsers,
+  userA,
+  userB,
+} from './auth-helpers.js';
 import { callTool, ScriptedModel, startInput, resumeInput } from './helpers.js';
 
 const url = process.env.TEST_DATABASE_URL;
@@ -62,10 +68,12 @@ async function setup(model: ScriptedModel, overrides: NodeJS.ProcessEnv = {}) {
   const app = createApp(database, config, model);
   apps.push(app);
   const headers = { authorization: `Bearer ${await fixture.sign()}` };
+  const { projectId } = await createProject(app, headers);
   const created = await app.inject({
     method: 'POST',
     url: '/conversations',
     headers,
+    payload: { projectId },
   });
   expect(created.statusCode).toBe(201);
   const id: string = created.json().conversationId;
@@ -97,6 +105,7 @@ async function setup(model: ScriptedModel, overrides: NodeJS.ProcessEnv = {}) {
     config,
     fixture,
     headers,
+    projectId,
     id,
     path,
     modelConfigId,
@@ -252,10 +261,13 @@ it('passes native input unchanged and sends SDK events and snapshots without pro
   );
   expect(JSON.stringify(snapshot)).toContain('model reasoning');
   expect(snapshot).not.toHaveProperty('canSubmit');
-  expect((await f.metadata()).json()).toMatchObject({
+  const metadata = (await f.metadata()).json();
+  expect(metadata).toMatchObject({
+    projectId: f.projectId,
     active: false,
     lastExecutionModelConfigId: f.modelConfigId,
   });
+  expect(metadata).not.toHaveProperty('userId');
 });
 
 it('requires ownership on every native execution, state, metadata and cancellation request', async () => {
@@ -267,13 +279,16 @@ it('requires ownership on every native execution, state, metadata and cancellati
     ['/cancel', 'POST'],
   ] as const) {
     for (const other of [false, true]) {
-      const headers = other
+      const headers: Record<string, string> = other
         ? { authorization: `Bearer ${await f.fixture.sign({ sub: userB })}` }
         : {};
+      const forgedStateRead = other && suffix === '';
+      if (forgedStateRead) headers['x-user-id'] = userA;
       const response = await f.app.inject({
         method,
         url: `${f.path}${suffix}`,
         headers,
+        query: forgedStateRead ? { userId: userA, thread_id: f.id } : undefined,
       });
       expect(response.statusCode).toBe(other ? 404 : 401);
     }
@@ -415,9 +430,11 @@ it('serializes admission and keeps cancellation active until the model drains', 
   expect((await f.next()).statusCode).toBe(409);
   const canceled = (await f.cancel()).json();
   expect(canceled).toMatchObject({
+    projectId: f.projectId,
     active: true,
     closedAt: expect.any(String),
   });
+  expect(canceled).not.toHaveProperty('userId');
   blocked.release();
   await running;
   expect((await f.cancel()).json()).toMatchObject({
@@ -425,6 +442,27 @@ it('serializes admission and keeps cancellation active until the model drains', 
     closedAt: canceled.closedAt,
   });
   expect((await f.input('closed')).statusCode).toBe(409);
+});
+
+it('cancels an active run using an uppercase conversation ID', async () => {
+  const blocked = gate();
+  const f = await setup(new ScriptedModel([blocked.response]));
+  const running = f.input('blocked').then((response) => response);
+  await blocked.entered;
+  const canceled = await f.app.inject({
+    method: 'POST',
+    url: `/conversations/${f.id.toUpperCase()}/cancel`,
+    headers: f.headers,
+  });
+  expect(canceled.statusCode).toBe(200);
+  blocked.release();
+  const response = await running;
+  expect(response.statusCode).toBe(200);
+  expect(response.body).not.toContain('unblocked');
+  expect((await f.metadata()).json()).toMatchObject({
+    active: false,
+    closedAt: expect.any(String),
+  });
 });
 
 it('stops and drains the current run when its HTTP client disconnects', async () => {

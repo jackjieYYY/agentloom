@@ -34,15 +34,21 @@ SDK 提供 `modelCallLimitMiddleware` 和 `toolCallLimitMiddleware`。当前锁�
 
 执行直接使用 `agent.streamEvents(input, { version: 'v3', ...config })`。HTTP 请求体采用 SDK 的输入形状；SSE 每个 `data` 是 SDK 产生的 `ProtocolEvent` 经 JSON 序列化后的原值。消息、工具、更新、状态和 lifecycle 事件的内容、顺序与序号均由 SDK 决定。
 
-| 功能           | HTTP / SDK 输入                                                                                      |
-| -------------- | ---------------------------------------------------------------------------------------------------- |
-| 创建、列出会话 | `POST /conversations`、`GET /conversations`，按 userId 隔离                                          |
-| 新输入         | `POST /conversations/:id/runs?modelConfigId=:id`，请求体 `{ messages: [{ role: 'user', content }] }` |
-| 普通继续       | `POST /conversations/:id/runs`，请求体 `null` 或空请求体；SDK 输入为 `null`                          |
-| 审批恢复       | 同一运行接口，请求体 `{ resume: { [interruptId]: { decisions } } }`，由 `new Command(body)` 恢复     |
-| 保存状态       | `GET /conversations/:id`，直接返回 `agent.graph.getState()` 的 snapshot                              |
-| 业务信息       | `GET /conversations/:id/metadata`，返回会话记录、active 和 approvalAudit                             |
-| 关闭会话       | `POST /conversations/:id/cancel`，保存关闭标记并通知当前调用停止                                     |
+| 功能     | HTTP / SDK 输入                                                                                      |
+| -------- | ---------------------------------------------------------------------------------------------------- |
+| 创建项目 | `POST /projects`，请求体 `{ name }`，返回 `projectId`、`name`、`createdAt` 和 `updatedAt`            |
+| 列出项目 | `GET /projects?cursor&limit`，按项目所有者分页                                                       |
+| 项目改名 | `PATCH /projects/:projectId`，请求体 `{ name }`，返回更新后的项目                                    |
+| 创建会话 | `POST /conversations`，请求体 `{ projectId }`，返回 `conversationId`、`projectId` 和 `createdAt`     |
+| 列出会话 | `GET /conversations?projectId=<uuid>&cursor&limit`，按指定项目分页                                   |
+| 新输入   | `POST /conversations/:id/runs?modelConfigId=:id`，请求体 `{ messages: [{ role: 'user', content }] }` |
+| 普通继续 | `POST /conversations/:id/runs`，请求体 `null` 或空请求体；SDK 输入为 `null`                          |
+| 审批恢复 | 同一运行接口，请求体 `{ resume: { [interruptId]: { decisions } } }`，由 `new Command(body)` 恢复     |
+| 保存状态 | `GET /conversations/:id`，直接返回 `agent.graph.getState()` 的 snapshot                              |
+| 业务信息 | `GET /conversations/:id/metadata`，返回会话记录、active 和 approvalAudit                             |
+| 关闭会话 | `POST /conversations/:id/cancel`，保存关闭标记并通知当前调用停止                                     |
+
+项目名称须包含非空白字符，保存原文。项目列表和会话列表按创建时间和 ID 降序排列，使用 `nextCursor` 获取下一页。会话访问权限由所属项目的所有者决定，会话列表的游标必须属于当前项目。项目归属由应用层管理，SDK 仍以 `conversationId` 作为 `thread_id` 保存状态。
 
 新输入仅接受一条用户消息，`content` 原样传递和保存，保留首尾空白、缩进、制表符与换行；全空白或超过 32000 字符返回 400。新输入必须选择模型，继续与审批沿用保存的执行模型配置 ID，不接受覆盖。
 

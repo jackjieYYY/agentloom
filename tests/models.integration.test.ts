@@ -10,8 +10,15 @@ import {
   conversations,
   modelConfigs,
   modelProviders,
+  projects,
 } from '../src/database/schema.js';
-import { jwtFixture, prepareUsers, userA, userB } from './auth-helpers.js';
+import {
+  createProject,
+  jwtFixture,
+  prepareUsers,
+  userA,
+  userB,
+} from './auth-helpers.js';
 import { ScriptedModel, startInput, resumeInput } from './helpers.js';
 
 const url = process.env.TEST_DATABASE_URL;
@@ -27,6 +34,7 @@ afterEach(async () => {
   const cleanup = createDatabase(url!);
   try {
     await cleanup.db.delete(conversations);
+    await cleanup.db.delete(projects);
     await cleanup.db.delete(modelConfigs);
     await cleanup.db.delete(modelProviders);
   } finally {
@@ -83,16 +91,13 @@ async function setup(model?: ScriptedModel) {
   });
   const modelA = ma.modelConfigId!;
   const modelB = mb.modelConfigId!;
-  const created = await app.inject({
-    method: 'POST',
-    url: '/conversations',
-    headers,
+  const { projectId } = await createProject(app, headers);
+  const { conversationId: id } = await request('POST', '/conversations', {
+    projectId,
   });
-  expect(created.statusCode).toBe(201);
-  const id = created.json().conversationId as string;
   const path = `/conversations/${id}`;
   return {
-    userId,
+    projectId,
     fixture,
     config,
     database,
@@ -234,12 +239,10 @@ it('switches A → B → A within one chat, preserves tool history and keeps cha
   ).json();
   expect(metadata.lastExecutionModelConfigId).toBe(f.modelA);
   expect(JSON.stringify(state)).not.toContain('private-key');
-  const created = await f.app.inject({
-    method: 'POST',
-    url: '/conversations',
-    headers: f.headers,
+  const { conversationId } = await f.request('POST', '/conversations', {
+    projectId: f.projectId,
   });
-  const otherPath = `/conversations/${created.json().conversationId}`;
+  const otherPath = `/conversations/${conversationId}`;
   await f.app.inject({
     method: 'POST',
     url: `${otherPath}/runs`,
@@ -318,59 +321,63 @@ it('persists the selected model across restart and rejects override on continuat
   ).toHaveLength(1);
 });
 
-it('shares model selection globally while isolating paginated chats by owner', async () => {
+it('shares model selection globally and scopes conversation pagination to one project', async () => {
   const f = await setup();
   const calls = providerMock();
-  const otherHeaders = {
-    authorization: `Bearer ${await f.fixture.sign({ sub: userA })}`,
-  };
-  const userHeaders = {
-    authorization: `Bearer ${await f.fixture.sign({ sub: userB })}`,
-  };
-  for (let i = 0; i < 3; i++)
-    await f.app.inject({
-      method: 'POST',
-      url: '/conversations',
-      headers: f.headers,
-    });
+  const { projectId } = f;
+  const sibling = await createProject(f.app, f.headers);
+  const siblingConversation = await f.request('POST', '/conversations', {
+    projectId: sibling.projectId,
+  });
+  const ids = await Promise.all(
+    [1, 2, 3].map(async () => {
+      const created = await f.request('POST', '/conversations', { projectId });
+      return created.conversationId as string;
+    }),
+  );
   // Force identical timestamps to exercise the id tie-breaker without sleeps.
   await f.database.db
     .update(conversations)
     .set({ createdAt: new Date('2025-01-01T00:00:00Z') })
-    .where(eq(conversations.userId, f.userId));
-  const page = (
-    await f.app.inject({ url: '/conversations?limit=2', headers: f.headers })
-  ).json();
-  const next = (
-    await f.app.inject({
-      url: `/conversations?limit=2&cursor=${page.nextCursor}`,
-      headers: f.headers,
-    })
-  ).json();
-  expect(page.items).toHaveLength(2);
-  expect(next.items).toHaveLength(2);
-  expect(next.nextCursor).toBeNull();
-  expect(
-    new Set(
-      [...page.items, ...next.items].map(
-        (row: { conversationId: string }) => row.conversationId,
-      ),
-    ).size,
-  ).toBe(4);
-  for (const headers of [otherHeaders, userHeaders]) {
-    expect(
-      (await f.app.inject({ url: '/conversations', headers })).json().items,
-    ).toEqual([]);
-    expect(
-      (await f.app.inject({ url: `/conversations?cursor=${f.id}`, headers }))
-        .statusCode,
-    ).toBe(404);
-  }
+    .where(eq(conversations.projectId, projectId));
+  const page = await f.app.inject({
+    url: '/conversations',
+    headers: f.headers,
+    query: { projectId, limit: '2' },
+  });
+  expect(page.statusCode, page.body).toBe(200);
+  const { items, nextCursor } = page.json();
+  const next = await f.app.inject({
+    url: '/conversations',
+    headers: f.headers,
+    query: { projectId, limit: '2', cursor: nextCursor },
+  });
+  expect(next.statusCode, next.body).toBe(200);
+  const expected = [...ids, f.id].sort().reverse();
+  const itemIds = (rows: { conversationId: string }[]) =>
+    rows.map((row) => row.conversationId);
+  expect(itemIds(items)).toEqual(expected.slice(0, 2));
+  expect(nextCursor).toBe(expected[1]);
+  expect(itemIds(next.json().items)).toEqual(expected.slice(2));
+  expect(next.json().nextCursor).toBeNull();
+  const siblingCursor = await f.app.inject({
+    url: '/conversations',
+    headers: f.headers,
+    query: { projectId, cursor: siblingConversation.conversationId },
+  });
+  expect(siblingCursor.statusCode).toBe(404);
+
+  const otherHeaders = {
+    authorization: `Bearer ${await f.fixture.sign({ sub: userA })}`,
+  };
+  const otherProject = await createProject(f.app, otherHeaders);
   const other = await f.app.inject({
     method: 'POST',
     url: '/conversations',
     headers: otherHeaders,
+    payload: { projectId: otherProject.projectId },
   });
+  expect(other.statusCode, other.body).toBe(201);
   expect(
     (
       await f.app.inject({
@@ -410,7 +417,7 @@ it('shares model selection globally while isolating paginated chats by owner', a
     expect(
       (
         await f.app.inject({
-          url: `/conversations?${query}`,
+          url: `/conversations?projectId=${projectId}&${query}`,
           headers: f.headers,
         })
       ).statusCode,

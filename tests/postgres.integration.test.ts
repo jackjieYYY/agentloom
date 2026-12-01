@@ -11,10 +11,15 @@ import { initializeDatabase } from '../src/database/initialize.js';
 import { createApp } from './app.js';
 import { ScriptedModel } from './helpers.js';
 import { parseConfig } from '../src/config/env.js';
-import { conversations, modelProviders } from '../src/database/schema.js';
+import {
+  conversations,
+  modelProviders,
+  projects,
+} from '../src/database/schema.js';
 import { eq, sql } from 'drizzle-orm';
 import {
   authEnv,
+  createProject,
   jwtFixture,
   prepareUsers,
   userA,
@@ -165,78 +170,126 @@ it('checks database health and reports unavailable PostgreSQL without leaking de
   }
 });
 
-it('creates owned conversations and denies other users and guessed IDs', async () => {
+async function setupProjectApp() {
   await initializeDatabase(url!);
   const db = database();
   const fixture = jwtFixture();
   await prepareUsers(db);
+  const headers = { authorization: `Bearer ${await fixture.sign()}` };
+  const otherHeaders = {
+    authorization: `Bearer ${await fixture.sign({ sub: userB })}`,
+    'x-user-id': userA,
+  };
   const app = createApp(
     db,
     parseConfig({ DATABASE_URL: url, ...fixture.env, NODE_ENV: 'production' }),
   );
-  const authorization = `Bearer ${await fixture.sign()}`;
-  let conversationId: string | undefined;
+  return { app, headers, otherHeaders };
+}
+
+it('creates, paginates and renames projects, rejecting blank names', async () => {
+  const { app, headers, otherHeaders } = await setupProjectApp();
   try {
+    const blank = await app.inject({
+      method: 'POST',
+      url: '/projects',
+      headers,
+      payload: { name: ' \t\n ' },
+    });
+    expect(blank.statusCode).toBe(400);
+
+    const name = '  First project\n';
+    const first = await createProject(app, headers, name);
+    expect(first).toEqual({
+      projectId: expect.stringMatching(/^[\da-f-]{36}$/),
+      name,
+      createdAt: expect.any(String),
+      updatedAt: expect.any(String),
+    });
+    const second = await createProject(app, headers, 'Second project');
+    const foreign = await createProject(app, otherHeaders);
+    const renamed = await app.inject({
+      method: 'PATCH',
+      url: `/projects/${first.projectId}`,
+      headers,
+      payload: { name: '  Renamed project\t' },
+    });
+    expect(renamed.statusCode, renamed.body).toBe(200);
+    expect(renamed.json()).toEqual({
+      ...first,
+      name: '  Renamed project\t',
+      updatedAt: expect.any(String),
+    });
+
+    const page = await app.inject({ url: '/projects?limit=1', headers });
+    expect(page.statusCode, page.body).toBe(200);
+    expect(page.json()).toEqual({
+      items: [second],
+      nextCursor: second.projectId,
+    });
+    const next = await app.inject({
+      url: '/projects',
+      headers,
+      query: { limit: '1', cursor: page.json().nextCursor },
+    });
+    expect(next.statusCode, next.body).toBe(200);
+    expect(next.json()).toEqual({ items: [renamed.json()], nextCursor: null });
+    const denied = await app.inject({
+      url: '/projects',
+      headers,
+      query: { cursor: foreign.projectId },
+    });
+    expect(denied.statusCode, denied.body).toBe(404);
+  } finally {
+    await app.close();
+  }
+});
+
+it('creates conversations in owned projects and denies foreign projects', async () => {
+  const { app, headers, otherHeaders } = await setupProjectApp();
+  try {
+    const { projectId } = await createProject(app, headers);
     const created = await app.inject({
       method: 'POST',
       url: '/conversations',
-      headers: {
-        authorization,
-        'x-user-id': 'forged',
-      },
-      payload: {},
+      headers: { ...headers, 'x-user-id': 'forged' },
+      payload: { projectId },
     });
-    expect(created.statusCode).toBe(201);
+    expect(created.statusCode, created.body).toBe(201);
     const conversation = created.json();
-    conversationId = conversation.conversationId;
-    expect(conversationId).toMatch(/^[\da-f-]{36}$/);
-    expect(Object.keys(conversation).sort()).toEqual([
-      'conversationId',
-      'createdAt',
-    ]);
-    expect(Number.isNaN(Date.parse(conversation.createdAt))).toBe(false);
-    const [stored] = await db.db
-      .select()
-      .from(conversations)
-      .where(eq(conversations.id, conversationId!));
-    expect(stored).toMatchObject({ userId: userA });
-    const owned = await app.inject({
-      url: `/conversations/${conversationId}`,
-      headers: { authorization },
+    const path = `/conversations/${conversation.conversationId}`;
+    expect(conversation).toEqual({
+      conversationId: expect.stringMatching(/^[\da-f-]{36}$/),
+      projectId,
+      createdAt: expect.any(String),
     });
+    expect(Number.isNaN(Date.parse(conversation.createdAt))).toBe(false);
+    const owned = await app.inject({ url: path, headers });
     expect(owned.statusCode).toBe(200);
     expect(owned.json()).toMatchObject({ values: {}, next: [], tasks: [] });
 
-    for (const claims of [{ sub: userB }]) {
-      const denied = await app.inject({
-        url: `/conversations/${conversationId}?userId=${userA}&thread_id=${conversationId}`,
-        headers: {
-          authorization: `Bearer ${await fixture.sign(claims)}`,
-          'x-user-id': userA,
-        },
-      });
-      expect(denied.statusCode).toBe(404);
+    for (const request of [
+      {
+        method: 'PATCH',
+        url: `/projects/${projectId}`,
+        payload: { name: 'forged' },
+      },
+      { method: 'POST', url: '/conversations', payload: { projectId } },
+      { method: 'GET', url: '/conversations', query: { projectId } },
+    ] as const) {
+      const denied = await app.inject({ ...request, headers: otherHeaders });
+      expect(denied.statusCode, denied.body).toBe(404);
       expect(denied.json()).toEqual({
         error: 'Not found',
         requestId: denied.headers['x-request-id'],
       });
     }
-    expect(
-      (
-        await app.inject({
-          url: `/conversations/${randomUUID()}`,
-          headers: { authorization },
-        })
-      ).statusCode,
-    ).toBe(404);
-    expect(
-      (await app.inject(`/conversations/${conversationId}`)).statusCode,
-    ).toBe(401);
+    const guessed = await app.inject({
+      url: `/conversations/${randomUUID()}`,
+      headers,
+    });
+    expect(guessed.statusCode).toBe(404);
   } finally {
-    if (conversationId)
-      await db.db
-        .delete(conversations)
-        .where(eq(conversations.id, conversationId));
     await app.close();
   }
 });
@@ -247,7 +300,8 @@ it('runs compiled ESM, preserves conversations across restarts and exits on SIGT
   const fixture = jwtFixture();
   await prepareUsers(db);
   const authorization = `Bearer ${await fixture.sign()}`;
-  let conversation: { conversationId: string; createdAt: string } | undefined;
+  let projectId: string | undefined;
+  let conversationId: string | undefined;
   try {
     for (let restart = 0; restart < 2; restart++) {
       const child = spawn(process.execPath, ['dist/server.js'], {
@@ -278,20 +332,30 @@ it('runs compiled ESM, preserves conversations across restarts and exits on SIGT
           child.once('error', reject);
         });
         expect((await fetch(`${address}/health`)).status).toBe(200);
-        if (!conversation) {
+        if (!conversationId) {
+          const headers = { authorization, 'content-type': 'application/json' };
+          const project = await fetch(`${address}/projects`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ name: 'Restart project' }),
+          });
+          expect(project.status).toBe(201);
+          ({ projectId } = (await project.json()) as { projectId: string });
           const created = await fetch(`${address}/conversations`, {
             method: 'POST',
-            headers: { authorization },
+            headers,
+            body: JSON.stringify({ projectId }),
           });
           expect(created.status).toBe(201);
-          conversation = (await created.json()) as {
+          ({ conversationId } = (await created.json()) as {
             conversationId: string;
-            createdAt: string;
-          };
+          });
         }
         const queried = await fetch(
-          `${address}/conversations/${conversation.conversationId}`,
-          { headers: { authorization } },
+          `${address}/conversations/${conversationId}`,
+          {
+            headers: { authorization },
+          },
         );
         expect(queried.status).toBe(200);
         expect(await queried.json()).toMatchObject({
@@ -310,9 +374,11 @@ it('runs compiled ESM, preserves conversations across restarts and exits on SIGT
       }
     }
   } finally {
-    if (conversation)
+    if (projectId) {
       await db.db
         .delete(conversations)
-        .where(eq(conversations.id, conversation.conversationId));
+        .where(eq(conversations.projectId, projectId));
+      await db.db.delete(projects).where(eq(projects.id, projectId));
+    }
   }
 }, 15000);
