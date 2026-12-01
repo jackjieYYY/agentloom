@@ -444,6 +444,27 @@ it('serializes admission and keeps cancellation active until the model drains', 
   expect((await f.input('closed')).statusCode).toBe(409);
 });
 
+it('cancels an active run using an uppercase conversation ID', async () => {
+  const blocked = gate();
+  const f = await setup(new ScriptedModel([blocked.response]));
+  const running = f.input('blocked').then((response) => response);
+  await blocked.entered;
+  const canceled = await f.app.inject({
+    method: 'POST',
+    url: `/conversations/${f.id.toUpperCase()}/cancel`,
+    headers: f.headers,
+  });
+  expect(canceled.statusCode).toBe(200);
+  blocked.release();
+  const response = await running;
+  expect(response.statusCode).toBe(200);
+  expect(response.body).not.toContain('unblocked');
+  expect((await f.metadata()).json()).toMatchObject({
+    active: false,
+    closedAt: expect.any(String),
+  });
+});
+
 it('stops and drains the current run when its HTTP client disconnects', async () => {
   const blocked = gate();
   const f = await setup(new ScriptedModel([blocked.response]));
