@@ -9,7 +9,7 @@ import { AIMessage } from '@langchain/core/messages';
 import { createApp } from './app.js';
 import { parseConfig } from '../src/config/env.js';
 import { createDatabase } from '../src/database/client.js';
-import { jwtFixture } from './auth-helpers.js';
+import { createProject, jwtFixture } from './auth-helpers.js';
 import { callTool, ScriptedModel, startInput } from './helpers.js';
 
 // An isolated Compose project and random ports never touch the developer's DB.
@@ -106,11 +106,13 @@ try {
       payload: { providerId: provider.json().providerId, modelName: 'smoke' },
     });
     assert.equal(model.statusCode, 201);
+    const { projectId } = await createProject(app, headers);
     for (const event of ['completed', '__interrupt__']) {
       const created = await app.inject({
         method: 'POST',
         url: '/conversations',
         headers,
+        payload: { projectId },
       });
       assert.equal(created.statusCode, 201);
       const id: string = created.json().conversationId;

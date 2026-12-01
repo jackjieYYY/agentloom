@@ -1,4 +1,6 @@
+import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
+import type { FastifyInstance } from 'fastify';
 import { SignJWT, type JWTPayload } from 'jose';
 import type { Database } from '../src/database/client.js';
 import { users } from '../src/database/schema.js';
@@ -17,6 +19,26 @@ export async function prepareUsers(database: Database, ids = [userA, userB]) {
     .values(
       ids.map((id) => ({ id, email: `${id}@example.com`, passwordHash })),
     );
+}
+
+export async function createProject(
+  app: FastifyInstance,
+  headers: { authorization: string },
+  name = 'Test project',
+) {
+  const response = await app.inject({
+    method: 'POST',
+    url: '/projects',
+    headers,
+    payload: { name },
+  });
+  assert.equal(response.statusCode, 201, response.body);
+  return response.json<{
+    projectId: string;
+    name: string;
+    createdAt: string;
+    updatedAt: string;
+  }>();
 }
 
 export const authEnv = {

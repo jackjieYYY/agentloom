@@ -8,7 +8,12 @@ import { createDatabase } from '../src/database/client.js';
 import { initializeDatabase } from '../src/database/initialize.js';
 import { users } from '../src/database/schema.js';
 import { createApp } from './app.js';
-import { jwtFixture, prepareUsers, userA } from './auth-helpers.js';
+import {
+  createProject,
+  jwtFixture,
+  prepareUsers,
+  userA,
+} from './auth-helpers.js';
 
 const url = process.env.TEST_DATABASE_URL;
 if (!url)
@@ -88,9 +93,16 @@ it('registers an enabled account, signs a seven-day JWT and returns public user 
   expect(me.statusCode).toBe(200);
   expect(me.json()).toEqual({ user });
   expect(me.headers['cache-control']).toBe('no-store');
+  const { projectId } = await createProject(app, headers);
   expect(
-    (await app.inject({ method: 'POST', url: '/conversations', headers }))
-      .statusCode,
+    (
+      await app.inject({
+        method: 'POST',
+        url: '/conversations',
+        headers,
+        payload: { projectId },
+      })
+    ).statusCode,
   ).toBe(201);
 });
 
@@ -244,14 +256,21 @@ it('rejects invalid credentials before protected business handlers and rechecks 
   }
   const headers = { authorization: `Bearer ${await fixture.sign()}` };
   expect((await app.inject({ url: '/auth/me', headers })).statusCode).toBe(200);
+  const { projectId } = await createProject(app, headers);
   await database.db
     .update(users)
     .set({ enabled: false })
     .where(eq(users.id, userA));
   expect((await app.inject({ url: '/auth/me', headers })).statusCode).toBe(401);
   expect(
-    (await app.inject({ method: 'POST', url: '/conversations', headers }))
-      .statusCode,
+    (
+      await app.inject({
+        method: 'POST',
+        url: '/conversations',
+        headers,
+        payload: { projectId },
+      })
+    ).statusCode,
   ).toBe(401);
   await database.db
     .update(users)
