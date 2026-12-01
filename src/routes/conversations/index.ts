@@ -51,7 +51,7 @@ const runRequest = z.union([
   z.object({ body: resume.nullable(), query: z.strictObject({}) }),
 ]);
 const listQuery = paginationQuery.extend(projectScope.shape);
-const paramsSchema = z.object({ conversationId: z.uuid() });
+const paramsSchema = z.object({ conversationId: z.uuid().toLowerCase() });
 
 type ConversationOptions = { database: Database; execution: Execution };
 const conversationRoutes: FastifyPluginAsync<ConversationOptions> = async (
